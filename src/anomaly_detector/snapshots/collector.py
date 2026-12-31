@@ -24,11 +24,14 @@ def collect(
 ) -> pd.DataFrame:
     """Profile `table` for every day in [start, end]; days without rows get row_count 0.
 
-    If the table has no `date_column`, the whole table is one partition dated `end`.
+    `date_column` matches case-insensitively (Snowflake reports unquoted names in upper case).
+    If the table has no such column, the whole table is one partition dated `end`.
     """
     columns = columns if columns is not None else source.schema(table)
-    if date_column not in {c.name for c in columns}:
-        date_column, start = None, end
+    wanted = (date_column or "").lower()
+    date_column = next((c.name for c in columns if c.name.lower() == wanted), None)
+    if date_column is None:
+        start = end
     stats = {(r["partition_date"], r["column_name"]): r for r in source.profile(
         table, columns, date_column, start, end
     )}  # fmt: skip

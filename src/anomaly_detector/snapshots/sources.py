@@ -18,6 +18,10 @@ NUMERIC_TYPES = {
 }  # fmt: skip
 
 
+def is_numeric(data_type: str) -> bool:
+    return data_type.upper().split("(")[0].strip() in NUMERIC_TYPES
+
+
 @dataclass(frozen=True)
 class Column:
     name: str
@@ -27,11 +31,14 @@ class Column:
 
     @property
     def numeric(self) -> bool:
-        return self.data_type.upper().split("(")[0].strip() in NUMERIC_TYPES
+        return is_numeric(self.data_type)
 
 
 class Source(ABC):
     name: str
+    # True only where a column keeps its ordinal for life and dropped ordinals are never reused,
+    # so a shared ordinal is evidence of a rename.
+    stable_ordinals: bool = False
 
     @abstractmethod
     def tables(self) -> list[str]: ...
@@ -149,7 +156,14 @@ class DuckDBSource(SqlSource):
 
 
 class PostgresSource(SqlSource):
-    """`conn` is a psycopg 3 connection; open it with autocommit=True for read-only probes."""
+    """`conn` is a psycopg 3 connection; open it with autocommit=True for read-only probes.
+
+    information_schema.columns.ordinal_position is pg_attribute.attnum: dropping a column leaves
+    a gap and new columns get a fresh number. DuckDB instead renumbers after DROP COLUMN, so a
+    newly added column can take a dropped column's position.
+    """
+
+    stable_ordinals = True
 
     def __init__(self, conn, schema_name: str = "public", name: str = "postgres"):
         super().__init__(name, schema_name)

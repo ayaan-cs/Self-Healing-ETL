@@ -68,7 +68,6 @@ schema as of any day can be reconstructed. `archive.<table>` keeps each removed 
 from before its removal, keyed by `id` (a pre-drop backup), so a replay can show removed columns
 with real data. Detectors should read only the `main` schema.
 
-
 ## Snapshots and schema drift (Phase 2)
 
 A daily snapshot records, per table, day and column: row count, null count and %, distinct
@@ -77,9 +76,11 @@ Sources: DuckDB, Postgres (psycopg 3) and an optional Snowflake adapter
 (`uv sync --extra snowflake`). They share one SQL query; see `snapshots/sources.py`.
 
 ```bash
+# Snapshot every table for one day (default: yesterday, UTC) and record drift proposals
 uv run anomaly-detector snapshot --duckdb data/full/warehouse.duckdb --date 2025-12-31
 uv run anomaly-detector snapshot --postgres "postgresql://user@localhost/db" --schema public
-uv run anomaly-detector approve --table orders --by alice   # human step: accept latest schema
+uv run anomaly-detector proposals                       # open proposals, with their schema ids
+uv run anomaly-detector approve --table orders --schema-id 3f2a9c1d0b7e --by alice
 
 # Replay a generated year day by day and score drift detection against the labels
 uv run anomaly-detector replay --warehouse data/full --store data/replay
@@ -87,17 +88,29 @@ uv run anomaly-detector replay --warehouse data/full --store data/replay
 
 ```
 <store>/snapshots/table=<t>/date=<d>/part-<run_id>.parquet  append-only snapshot rows
-<store>/approvals.jsonl   approved schemas (latest per table is the baseline)
-<store>/proposals.jsonl   detected drift: added / removed / retyped / possible renames
+<store>/approvals.jsonl   approved schemas with their schema ids (latest per table is current)
+<store>/proposals.jsonl   drift proposals and their resolutions (approved / superseded)
+<store>/REPLAY            marks a replay store; live runs and approve refuse it
 <store>/eval.json         replay only: precision, recall, misses and false positives
 ```
 
-Every row carries `snapshot_at`; files are never overwritten (a repeated run id raises
-`FileExistsError`) and every frame is validated by the Pandera schema in `snapshots/format.py`.
-Drift is diffed against the last *approved* schema and only recorded: nothing is approved or
-changed automatically. Renames are inferred from same type plus same ordinal position or
-similar stats, and are always reported as `possible`.
+Every row carries `snapshot_at` and every frame is validated by the Pandera schema in
+`snapshots/format.py`. Appends are all-or-nothing and never overwrite: files are staged under a
+temporary name and linked into place, and a repeated run id raises `FileExistsError`.
 
-`snapshot` and `approve` default to `--store data/snapshots`. Postgres tests run when
-`POSTGRES_TEST_DSN` points at a database they may create a `snapshot_test` schema in, and are
-skipped otherwise.
+Drift is diffed against the last *approved* schema and only recorded, each change once while
+its proposal is open. Nothing is approved automatically: `approve` names the schema id the
+reviewer looked at, so drift that arrived later is not approved with it. Proposals reflected in
+the approved schema become `approved`, the rest `superseded` (the next run proposes them again
+if they persist). Renames are inferred from the same type plus similar stats (null rate,
+uniqueness, quartiles within half an IQR), or the same ordinal position on Postgres, whose
+ordinals are never reused; DuckDB renumbers ordinals after `DROP COLUMN`, so ordinals are not
+used there. Renames are always reported as `possible`.
+
+The replay keeps simulated approvals in its own store (`REPLAY` marker) and reads removed
+columns from `archive.*`, so a same-day removal and addition of the same type can show up as a
+false rename, as it would in a live warehouse.
+
+`snapshot`, `proposals` and `approve` default to `--store data/snapshots`. Postgres tests run
+when `POSTGRES_TEST_DSN` points at a database they may create a `snapshot_test` schema in, and
+are skipped otherwise.

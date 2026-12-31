@@ -1,9 +1,11 @@
 """Diff a table's current schema against its last approved schema.
 
 Reports added, removed and retyped columns, and pairs a removed column with an added column of
-the same type as a *possible* rename when they share an ordinal position or their stats look
-alike. Column names are deliberately not compared: a rename can be to any name. This module only
-detects and describes drift; approving a new schema is a separate, human step.
+the same type as a *possible* rename when their stats look alike or, for sources with stable
+ordinals (Postgres), when they share an ordinal position. DuckDB renumbers ordinals after
+DROP COLUMN, so there a shared ordinal is not evidence. Column names are deliberately not
+compared: a rename can be to any name. This module only detects and describes drift; approving
+a new schema is a separate, human step.
 """
 
 from dataclasses import dataclass
@@ -26,8 +28,16 @@ class DriftEvent:
     evidence: str = ""
 
 
+def _missing(value) -> bool:
+    return value is None or value != value  # NaN is the only value not equal to itself
+
+
 def stats_similar(old: dict | None, new: dict | None) -> bool:
-    """Same null rate (±5 pts), uniqueness (±0.1) and, if numeric, quartiles (±25%)."""
+    """Same null rate (±5 pts), uniqueness (±0.1) and, if numeric, quartiles within half an IQR.
+
+    The IQR scale keeps the quartile test meaningful for values near zero, where a relative
+    tolerance fails on ordinary day-to-day sampling noise.
+    """
     if not old or not new or not old["row_count"] or not new["row_count"]:
         return False
     if abs(old["null_pct"] - new["null_pct"]) > 0.05:
@@ -39,13 +49,13 @@ def stats_similar(old: dict | None, new: dict | None) -> bool:
 
     if abs(uniqueness(old) - uniqueness(new)) > 0.1:
         return False
-    for k in STAT_KEYS:
-        a, b = old.get(k), new.get(k)
-        if (a is None) != (b is None):
-            return False
-        if a is not None and abs(a - b) > 0.25 * max(abs(a), abs(b), 1e-9):
-            return False
-    return True
+    numeric_old, numeric_new = not _missing(old.get("p50")), not _missing(new.get("p50"))
+    if numeric_old != numeric_new:
+        return False
+    if not numeric_old:
+        return True
+    scale = max(old["p75"] - old["p25"], new["p75"] - new["p25"], 1e-9)
+    return all(abs(old[k] - new[k]) <= 0.5 * scale for k in STAT_KEYS)
 
 
 def diff_schema(
@@ -54,6 +64,7 @@ def diff_schema(
     current: list[Column],
     approved_stats: dict[str, dict] | None = None,
     current_stats: dict[str, dict] | None = None,
+    use_ordinals: bool = False,
 ) -> list[DriftEvent]:
     """`approved_stats` are the latest stats seen for approved columns, keyed by column name."""
     approved_stats, current_stats = approved_stats or {}, current_stats or {}
@@ -67,7 +78,7 @@ def diff_schema(
         for a in added:
             if r.data_type != a.data_type:
                 continue
-            same_slot = r.ordinal == a.ordinal
+            same_slot = use_ordinals and r.ordinal == a.ordinal
             similar = stats_similar(approved_stats.get(r.name), current_stats.get(a.name))
             if same_slot or similar:
                 candidates.append((-(same_slot + similar), r.ordinal, r, a, same_slot, similar))

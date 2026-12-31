@@ -8,7 +8,7 @@ import pytest
 from conftest import CFG
 
 from anomaly_detector.snapshots.collector import collect
-from anomaly_detector.snapshots.daily import approve_latest, run_daily
+from anomaly_detector.snapshots.daily import approve_schema, run_daily
 from anomaly_detector.snapshots.sources import DuckDBSource, PostgresSource
 from anomaly_detector.snapshots.store import SnapshotStore
 
@@ -63,15 +63,36 @@ def test_postgres_profile_matches_duckdb(con, pg):
         assert post[q].tolist() == pytest.approx(duck[q].tolist(), nan_ok=True)
 
 
-def test_postgres_daily_run_flags_rename(pg, tmp_path):
+@pytest.fixture
+def baseline(pg, tmp_path):
     conn, table, end = pg
     source = PostgresSource(conn, "snapshot_test")
     store = SnapshotStore(tmp_path)
-    run_daily(source, store, end - timedelta(days=1), "run-1", NOW)
-    approve_latest(store, table, "alice")
+    sid, _ = run_daily(source, store, end - timedelta(days=1), "run-1", NOW)[table]
+    approve_schema(store, table, sid, "alice", NOW)
+    return conn, source, store, table, end
+
+
+def test_postgres_daily_run_flags_rename_with_ordinal_evidence(baseline):
+    conn, source, store, table, end = baseline
     victim = next(c for c in store.approved_schema(table) if c.name not in ("id", "event_date"))
     conn.execute(f'ALTER TABLE snapshot_test.{table} RENAME COLUMN "{victim.name}" TO renamed_x')
-    events = run_daily(source, store, end, "run-2", NOW)[table]
+    _, events = run_daily(source, store, end, "run-2", NOW)[table]
     assert [(e.kind, e.old_name, e.new_name, e.certainty) for e in events] == [
         ("renamed", victim.name, "renamed_x", "possible")
+    ]
+    assert "same ordinal position" in events[0].evidence
+
+
+def test_postgres_never_reuses_a_dropped_ordinal(baseline):
+    conn, source, store, table, end = baseline
+    last = store.approved_schema(table)[-1]
+    conn.execute(f'ALTER TABLE snapshot_test.{table} DROP COLUMN "{last.name}"')
+    pg_type = PG_TYPES.get(last.data_type, last.data_type)
+    conn.execute(f"ALTER TABLE snapshot_test.{table} ADD COLUMN unrelated {pg_type}")
+    assert {c.name: c.ordinal for c in source.schema(table)}["unrelated"] > last.ordinal
+    _, events = run_daily(source, store, end, "run-2", NOW)[table]
+    assert sorted((e.kind, e.column) for e in events) == [
+        ("added", "unrelated"),
+        ("removed", last.name),
     ]

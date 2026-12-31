@@ -32,13 +32,19 @@ def main(argv: list[str] | None = None) -> None:
     src.add_argument("--duckdb", type=Path, help="path to a DuckDB database file")
     src.add_argument("--postgres", help="libpq connection string")
     snap.add_argument("--schema", help="schema to snapshot (default: main / public)")
-    snap.add_argument("--date", type=date.fromisoformat, default=date.today())
+    snap.add_argument(
+        "--date", type=date.fromisoformat, help="partition day (default: yesterday, UTC)"
+    )
     snap.add_argument("--run-id", help="default: run-<UTC timestamp>")
 
-    appr = sub.add_parser("approve", help="approve a table's latest snapshot schema as baseline")
+    appr = sub.add_parser("approve", help="approve a reviewed schema of a table as its baseline")
     appr.add_argument("--store", type=Path, default=Path("data/snapshots"))
     appr.add_argument("--table", required=True)
+    appr.add_argument("--schema-id", required=True, help="as printed by snapshot / proposals")
     appr.add_argument("--by", required=True, help="name of the person approving")
+
+    props = sub.add_parser("proposals", help="list open drift proposals")
+    props.add_argument("--store", type=Path, default=Path("data/snapshots"))
 
     rep = sub.add_parser("replay", help="replay daily snapshots of a generated warehouse")
     rep.add_argument("--warehouse", type=Path, default=Path("data/warehouse"))
@@ -48,11 +54,22 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "snapshot":
         return _snapshot(args)
     if args.command == "approve":
-        from .snapshots.daily import approve_latest
+        from .snapshots.daily import approve_schema
         from .snapshots.store import SnapshotStore
 
-        approve_latest(SnapshotStore(args.store), args.table, args.by)
-        return print(f"Approved latest schema of {args.table} (by {args.by})")
+        store = SnapshotStore(args.store)
+        resolved = approve_schema(store, args.table, args.schema_id, args.by)
+        print(f"Approved schema {args.schema_id} of {args.table} (by {args.by})")
+        return print(", ".join(f"{k}: {len(v)} proposals" for k, v in resolved.items()))
+    if args.command == "proposals":
+        from .snapshots.store import SnapshotStore
+
+        for p in SnapshotStore(args.store).open_proposals():
+            print(
+                f"{p['detected_on']} {p['table']}: {p['certainty']} {p['kind']} {p['column']} "
+                f"(schema {p['schema_id']}) {p['evidence']}".rstrip()
+            )
+        return None
     if args.command == "replay":
         return _replay(args)
     if args.command == "generate":
@@ -76,24 +93,26 @@ def _snapshot(args) -> None:
     from .snapshots.sources import DuckDBSource, PostgresSource
     from .snapshots.store import SnapshotStore
 
-    run_id = args.run_id or datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ")
+    now = datetime.now(UTC)
+    day = args.date or now.date() - timedelta(days=1)
+    run_id = args.run_id or now.strftime("run-%Y%m%dT%H%M%SZ")
     store = SnapshotStore(args.store)
     if args.duckdb:
         import duckdb
 
         with duckdb.connect(str(args.duckdb), read_only=True) as con:
-            results = run_daily(DuckDBSource(con, args.schema or "main"), store, args.date, run_id)
+            results = run_daily(DuckDBSource(con, args.schema or "main"), store, day, run_id)
     else:
         import psycopg
 
         with psycopg.connect(args.postgres, autocommit=True) as conn:
             source = PostgresSource(conn, args.schema or "public")
-            results = run_daily(source, store, args.date, run_id)
-    for table, events in results.items():
+            results = run_daily(source, store, day, run_id)
+    for table, (sid, events) in results.items():
         if events is None:
-            print(f"{table}: no approved schema yet (run `approve`)")
+            print(f"{table}: no approved schema yet; review it, then approve schema {sid}")
         for e in events or []:
-            print(f"{table}: {e.certainty} {e.kind} {e.column} {e.evidence}".rstrip())
+            print(f"{table}: {e.certainty} {e.kind} {e.column} (schema {sid}) {e.evidence}")
     print(f"Snapshot {run_id} of {len(results)} tables written to {args.store}")
 
 

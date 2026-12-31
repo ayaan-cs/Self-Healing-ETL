@@ -3,12 +3,15 @@
 The generated warehouse stores each table as it looks after the last day. ReplaySource rebuilds
 "the table as of day D": it takes the schema valid on D from meta.schema_history and reads each
 historical column from the final column in the same stable slot (renamed columns keep their slot;
-retyped columns are cast back with TRY_CAST). Removed columns read as NULL because the generator
-does not keep their values. Days with the same schema are profiled in one GROUP BY query.
+retyped columns are cast back with TRY_CAST). Removed columns are read from archive.<table>, the
+generator's pre-removal backup, joined on id. Days with the same schema are profiled in one
+GROUP BY query.
 
-Drift is diffed day by day against the last approved schema. A simulated reviewer approves the
-first day's schema and every schema change right after it is recorded, standing in for the human
-approval step so each change is reported once.
+The replay models a DuckDB warehouse, whose ordinals are not stable, and its slots are generator
+identity, so drift is diffed without ordinal evidence: renames must be inferred from stats.
+A simulated reviewer approves the first day's schema and every schema change right after it is
+recorded, standing in for the human approval step. That only ever happens in a store marked as a
+replay store (SnapshotStore.mark_replay), which live runs and `approve` refuse to use.
 """
 
 from collections import defaultdict
@@ -22,7 +25,7 @@ from ..generator.warehouse import WAREHOUSE_FILE
 from .collector import collect
 from .drift import DriftEvent, diff_schema
 from .sources import Column, DuckDBSource, quote
-from .store import SnapshotStore, schema_from_rows
+from .store import SnapshotStore, schema_from_rows, schema_id
 
 REVIEWER = "simulated-reviewer"
 KINDS = {
@@ -38,6 +41,19 @@ class ReplaySource(DuckDBSource):
         super().__init__(con, name="replay")
         self.history = history
         self.as_of = as_of
+        self.archived = {
+            (t, c)
+            for t, c in con.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = 'archive' AND column_name <> 'id'"
+            ).fetchall()
+        }
+
+    def table_sql(self, table: str) -> str:
+        if not any(t == table for t, _ in self.archived):
+            return super().table_sql(table)
+        archive = f"{quote('archive')}.{quote(table)}"
+        return f"{super().table_sql(table)} LEFT JOIN {archive} USING ({quote('id')})"
 
     def tables(self) -> list[str]:
         return sorted(self.history)
@@ -53,6 +69,8 @@ class ReplaySource(DuckDBSource):
     def column_sql(self, table: str, column: Column) -> str:
         final = {slot: (n, t) for n, t, slot, _, to in self.history[table] if to is None}
         if column.ordinal not in final:
+            if (table, column.name) in self.archived:
+                return quote(column.name)
             return f"CAST(NULL AS {column.data_type})"
         name, typ = final[column.ordinal]
         if typ == column.data_type:
@@ -87,6 +105,7 @@ def segments(rows: list[tuple], start: date, end: date) -> list[tuple[date, date
 def replay(
     warehouse_dir: Path, store: SnapshotStore, start: date, end: date
 ) -> list[tuple[date, DriftEvent]]:
+    store.mark_replay()
     found = []
     with duckdb.connect(str(Path(warehouse_dir) / WAREHOUSE_FILE), read_only=True) as con:
         history = load_history(con)
@@ -115,14 +134,16 @@ def review_day_by_day(
     for day, rows in df.groupby("partition_date", sort=True):
         current = schema_from_rows(rows)
         stats = {r["column_name"]: r for r in rows.to_dict("records")}
-        approved_at = datetime.combine(day + timedelta(days=1), time(), UTC)
+        at = datetime.combine(day + timedelta(days=1), time(), UTC)
         if approved is None:
-            store.approve(table, current, f"{REVIEWER} (baseline)", approved_at)
+            store.approve(table, current, f"{REVIEWER} (baseline)", at)
             approved = current
         elif events := diff_schema(table, approved, current, last_stats, stats):
-            store.record_proposals(events, day, f"replay-{day}")
+            sid = schema_id(current)
+            for p in store.record_proposals(table, events, day, f"replay-{day}", sid):
+                store.resolve(p["proposal_id"], "approved", REVIEWER, at, sid)
             found += [(day, e) for e in events]
-            store.approve(table, current, REVIEWER, approved_at)
+            store.approve(table, current, REVIEWER, at)
             approved = current
         last_stats.update(stats)
     return found

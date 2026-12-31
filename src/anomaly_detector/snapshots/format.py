@@ -8,7 +8,7 @@ import pandas as pd
 import pandera.pandas as pa
 import pyarrow
 
-from .sources import QUANTILES
+from .sources import QUANTILES, is_numeric
 
 ARROW_SCHEMA = pyarrow.schema(
     [
@@ -39,6 +39,31 @@ def _quantiles_ordered(df: pd.DataFrame) -> pd.Series:
     return ok
 
 
+PARTITION = ["run_id", "table_name", "partition_date"]
+
+
+def _null_pct_matches(df: pd.DataFrame) -> pd.Series:
+    expected = df["null_count"] / df["row_count"].where(df["row_count"] > 0)
+    return df["null_pct"].isna() | ((df["null_pct"] - expected).abs() <= 1e-9)
+
+
+def _row_count_per_partition(df: pd.DataFrame) -> pd.Series:
+    return df.groupby(PARTITION)["row_count"].transform("nunique") == 1
+
+
+def _quantiles_only_numeric(df: pd.DataFrame) -> pd.Series:
+    numeric = df["data_type"].map(is_numeric).astype(bool)
+    return numeric | df[list(QUANTILES)].isna().all(axis=1)
+
+
+def _ordinal_unique_per_partition(df: pd.DataFrame) -> pd.Series:
+    return ~df.duplicated([*PARTITION, "ordinal"], keep=False)
+
+
+def _distinct_if_values(df: pd.DataFrame) -> pd.Series:
+    return (df["row_count"] == df["null_count"]) | (df["distinct_count"] >= 1)
+
+
 SNAPSHOT_SCHEMA = pa.DataFrameSchema(
     {
         "run_id": pa.Column(str),
@@ -48,7 +73,7 @@ SNAPSHOT_SCHEMA = pa.DataFrameSchema(
         "partition_date": pa.Column(pa.Date),
         "column_name": pa.Column(str),
         "ordinal": pa.Column(int, pa.Check.ge(1)),
-        "data_type": pa.Column(str),
+        "data_type": pa.Column(str, pa.Check.str_length(min_value=1)),
         "nullable": pa.Column(bool),
         "row_count": pa.Column(int, pa.Check.ge(0)),
         "null_count": pa.Column(int, pa.Check.ge(0)),
@@ -66,6 +91,11 @@ SNAPSHOT_SCHEMA = pa.DataFrameSchema(
             lambda df: df["null_pct"].isna() == (df["row_count"] == 0), name="null_pct_iff_rows"
         ),
         pa.Check(_quantiles_ordered, name="quantiles_ordered"),
+        pa.Check(_null_pct_matches, name="null_pct_matches_counts"),
+        pa.Check(_row_count_per_partition, name="one_row_count_per_partition"),
+        pa.Check(_quantiles_only_numeric, name="quantiles_only_numeric"),
+        pa.Check(_ordinal_unique_per_partition, name="ordinal_unique_per_partition"),
+        pa.Check(_distinct_if_values, name="distinct_if_non_null"),
     ],
     unique=["run_id", "table_name", "partition_date", "column_name"],
     strict=True,
