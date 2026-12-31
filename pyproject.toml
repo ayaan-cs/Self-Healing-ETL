@@ -8,11 +8,19 @@ dependencies = [
     "duckdb==2.0.1",
     "holidays==0.111",
     "numpy==2.6.0",
+    "pandas==3.1.2",
+    "pandera==0.37.1",
+    "psycopg[binary]==3.3.11",
     "pyarrow==26.0.1",
 ]
 
 [project.scripts]
 anomaly-detector = "anomaly_detector.cli:main"
+
+[project.optional-dependencies]
+snowflake = [
+    "snowflake-connector-python==5.4.0",
+]
 
 [dependency-groups]
 dev = [

@@ -1,7 +1,7 @@
 # Self-Healing-ETL
 
-Pipeline anomaly and schema drift detector. Phase 1 contains only the synthetic warehouse
-generator used to train and evaluate later detectors.
+Pipeline anomaly and schema drift detector. Phase 1 is the synthetic warehouse generator used
+to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drift detection.
 
 ## Setup
 
@@ -67,3 +67,37 @@ name. `meta.schema_history` records each column version with `valid_from`/`valid
 schema as of any day can be reconstructed. `archive.<table>` keeps each removed column's values
 from before its removal, keyed by `id` (a pre-drop backup), so a replay can show removed columns
 with real data. Detectors should read only the `main` schema.
+
+
+## Snapshots and schema drift (Phase 2)
+
+A daily snapshot records, per table, day and column: row count, null count and %, distinct
+count, p05/p25/p50/p75/p95 (numeric columns) and the column's type, nullability and ordinal.
+Sources: DuckDB, Postgres (psycopg 3) and an optional Snowflake adapter
+(`uv sync --extra snowflake`). They share one SQL query; see `snapshots/sources.py`.
+
+```bash
+uv run anomaly-detector snapshot --duckdb data/full/warehouse.duckdb --date 2025-12-31
+uv run anomaly-detector snapshot --postgres "postgresql://user@localhost/db" --schema public
+uv run anomaly-detector approve --table orders --by alice   # human step: accept latest schema
+
+# Replay a generated year day by day and score drift detection against the labels
+uv run anomaly-detector replay --warehouse data/full --store data/replay
+```
+
+```
+<store>/snapshots/table=<t>/date=<d>/part-<run_id>.parquet  append-only snapshot rows
+<store>/approvals.jsonl   approved schemas (latest per table is the baseline)
+<store>/proposals.jsonl   detected drift: added / removed / retyped / possible renames
+<store>/eval.json         replay only: precision, recall, misses and false positives
+```
+
+Every row carries `snapshot_at`; files are never overwritten (a repeated run id raises
+`FileExistsError`) and every frame is validated by the Pandera schema in `snapshots/format.py`.
+Drift is diffed against the last *approved* schema and only recorded: nothing is approved or
+changed automatically. Renames are inferred from same type plus same ordinal position or
+similar stats, and are always reported as `possible`.
+
+`snapshot` and `approve` default to `--store data/snapshots`. Postgres tests run when
+`POSTGRES_TEST_DSN` points at a database they may create a `snapshot_test` schema in, and are
+skipped otherwise.
