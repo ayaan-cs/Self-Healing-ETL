@@ -64,6 +64,14 @@ def test_warm_up_suppresses_until_enough_forecast_errors():
     assert scored["day"].iloc[0] == (START + pd.Timedelta(days=14)).date()
 
 
+def test_holiday_in_warm_up_delays_alerts_by_one_day_not_a_week():
+    s = weekly_series()
+    holiday = (START + pd.Timedelta(days=19)).date()
+    scored = score_series(s, "rows", {holiday}).set_index("day")
+    live = scored.index[~scored["suppressed"]]
+    assert live[0] == (START + pd.Timedelta(days=29)).date()
+
+
 def test_holiday_offset_is_learned_and_first_holiday_suppressed():
     s = weekly_series(300)
     hols = [date(2025, m, 15) for m in (3, 5, 7, 9)]

@@ -265,8 +265,8 @@ def reliability(models: dict, test: pd.DataFrame, n_bins: int = 10) -> dict:
     for fam, g in test.groupby("family"):
         p = models[fam].predict_proba(np.log1p(g[["z"]].abs().to_numpy()))[:, 1]
         y = g["y"].to_numpy()
-        prob_true, prob_pred = calibration_curve(y, p, n_bins=n_bins, strategy="quantile")
-        counts = np.histogram(p, bins=np.quantile(p, np.linspace(0, 1, n_bins + 1)))[0]
+        prob_true, prob_pred = calibration_curve(y, p, n_bins=n_bins, strategy="uniform")
+        counts = np.histogram(p, bins=np.linspace(0, 1, n_bins + 1))[0]
         out[fam] = {
             "n": len(y),
             "positives": int(y.sum()),
@@ -274,7 +274,7 @@ def reliability(models: dict, test: pd.DataFrame, n_bins: int = 10) -> dict:
             "brier_base_rate": round(float(brier_score_loss(y, np.full(len(y), y.mean()))), 5),
             "prob_pred": prob_pred.round(4).tolist(),
             "prob_true": prob_true.round(4).tolist(),
-            "bin_counts": counts.tolist(),
+            "bin_counts": counts[counts > 0].tolist(),
         }
     return out
 
@@ -291,8 +291,8 @@ def plot_reliability(rel: dict, path, title: str) -> None:
         r = rel[fam]
         ax.plot([0, 1], [0, 1], "--", color="grey", lw=1)
         ax.plot(r["prob_pred"], r["prob_true"], "o-")
-        ax.set_xscale("symlog", linthresh=0.01)
-        ax.set_yscale("symlog", linthresh=0.01)
+        for x, y, n in zip(r["prob_pred"], r["prob_true"], r["bin_counts"], strict=True):
+            ax.annotate(f"n={n}", (x, y), fontsize=6, xytext=(3, -8), textcoords="offset points")
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
         ax.set_title(f"{fam}: Brier {r['brier']:.4f} (base {r['brier_base_rate']:.4f})", fontsize=9)

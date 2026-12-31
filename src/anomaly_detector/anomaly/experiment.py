@@ -33,10 +33,10 @@ def _scores(out: Path, name: str, store: Path, variant: str) -> pd.DataFrame:
     path = out / f"scores-{name}-{variant}.parquet"
     if path.exists():
         return pd.read_parquet(path)
-    if variant == "prophet":
+    if variant.startswith("prophet"):
         from .prophet_compare import score_store_prophet
 
-        scores = score_store_prophet(store)
+        scores = score_store_prophet(store, pooled_holidays=variant == "prophet_pooled")
     else:
         scores = score_store(store, StlConfig(holiday_handling=variant == "holidays"))
     scores.to_parquet(path, index=False)
@@ -90,30 +90,37 @@ def run(
         rel,
         out / "reliability.png",
         "P(anomaly | |z|): logistic fit on tuning seeds, evaluated on held-out seeds "
-        "(quantile bins, symlog axes)",
+        "(10 uniform bins; n = series-days per bin)",
     )
 
     if prophet:
         row_kinds = ("row_drop", "row_spike")
         rows_only = {n: [a for a in labels[n] if a.type in row_kinds] for n in labels}
-        p_tune = [(n, _scores(out, n, s, "prophet"), rows_only[n]) for n, _, s in tune_sets]
-        p_th, p_sweep = tune(
-            [s for _, s, _ in p_tune],
-            [lab for _, _, lab in p_tune],
-            {"rows": BUDGET["rows"], "nulls": np.inf, "quantiles": np.inf, "iforest": np.inf},
-            GRID,
-        )
-        p_sweep[p_sweep["family"] == "rows"].to_csv(out / "prophet_sweep.csv", index=False)
-        p_th = Thresholds(p_th.rows, np.inf, np.inf, np.inf)
-        p_eval = [(n, _scores(out, n, s, "prophet"), rows_only[n]) for n, _, s in eval_sets]
         stl_rows = [(n, s[s["family"] == "rows"], rows_only[n]) for n, s, _ in evals["holidays"]]
-        result["prophet"] = {
-            "rows_threshold": p_th.rows,
-            "prophet": report(*_pool(p_eval), p_th),
-            "stl_same_series": report(
-                *_pool(stl_rows), Thresholds(th.rows, np.inf, np.inf, np.inf)
-            ),
+        rows_th = Thresholds(th.rows, np.inf, np.inf, np.inf)
+        result["prophet"] = {"stl_same_series": report(*_pool(stl_rows), rows_th)}
+        only_rows = {
+            "rows": BUDGET["rows"],
+            "nulls": np.inf,
+            "quantiles": np.inf,
+            "iforest": np.inf,
         }
+        for variant in ("prophet", "prophet_pooled"):
+            p_tune = [(n, _scores(out, n, s, variant), rows_only[n]) for n, _, s in tune_sets]
+            p_th, p_sweep = tune(
+                [s for _, s, _ in p_tune], [lab for _, _, lab in p_tune], only_rows, GRID
+            )
+            p_sweep[p_sweep["family"] == "rows"].to_csv(out / f"{variant}_sweep.csv", index=False)
+            p_eval = [(n, _scores(out, n, s, variant), rows_only[n]) for n, _, s in eval_sets]
+            p_rows = Thresholds(p_th.rows, np.inf, np.inf, np.inf)
+            result["prophet"][variant] = {
+                "rows_threshold": p_th.rows,
+                "budget_met": bool(
+                    (p_sweep[p_sweep["family"] == "rows"]["false_per_week"] <= BUDGET["rows"]).any()
+                ),
+                "eval": report(*_pool(p_eval), p_rows),
+                "eval_at_stl_threshold": report(*_pool(p_eval), rows_th),
+            }
 
     (out / "phase3_report.json").write_text(json.dumps(result, indent=2, default=str))
     return result

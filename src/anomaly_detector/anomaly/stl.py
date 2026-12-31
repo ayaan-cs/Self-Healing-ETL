@@ -7,12 +7,12 @@ days of history, MSTL adds a 365-day seasonal component (MSTL drops periods long
 the series, so yearly seasonality needs two years of data).
 
 Scale: the MAD (x 1.4826) of the series' own past out-of-sample forecast errors over the last
-`window` scored days, floored (see `scale_floor`); in-sample STL residuals on a 56-day window
-were 5-10x too small. Until `min_errors` errors exist, days use the in-sample scale and are
-suppressed (scored, never alerted). z = (value - expected) / scale. For column metrics, whose
-noise is sampling noise ~ 1/sqrt(rows), errors are stored times sqrt(rows that day) and the
-scale is divided by sqrt(rows on the scored day); weekend days with few rows were otherwise
-2-4x over-alerted.
+`window` scored days, updated daily and floored (see `scale_floor`); in-sample STL residuals
+on a 56-day window were 5-10x too small. Until `min_errors` errors exist (holidays add none),
+days use the in-sample scale and are suppressed (scored, never alerted).
+z = (value - expected) / scale. Column metrics carry sampling noise ~ 1/sqrt(rows), so their
+errors are stored times sqrt(rows that day) and the scale is divided by sqrt(rows on the scored
+day); weekend days with few rows were otherwise 2-4x over-alerted.
 
 Cleaning: history keeps days with |z| <= clean_z; other days, holidays and missing days are
 replaced by their forecast, so an anomaly does not leak into the baseline that judges the days
@@ -134,12 +134,12 @@ def score_series(
             continue
         expected, in_sample = _forecast(clean, t, cfg)
         floor = scale_floor(metric, y[max(0, t - cfg.window) : t])
-        warm = len(errors) < cfg.min_errors
-        unit = mad_sigma(errors[-cfg.window :]) if not warm else 0.0
         for h in range(min(cfg.refit_every, len(y) - t)):
             i = t + h
             exp = expected[h]
-            scale = max(in_sample if warm else unit / root_n[i], floor)
+            warm = len(errors) < cfg.min_errors
+            unit = in_sample if warm else mad_sigma(errors[-cfg.window :]) / root_n[i]
+            scale = max(unit, floor)
             holiday = days[i] in holidays
             suppressed = warm
             if holiday and cfg.holiday_handling:
