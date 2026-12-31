@@ -139,8 +139,9 @@ largest null / median / IQR |z|, mean |z| and the share above 2), refit weekly o
 84 non-holiday days, and alerts at `--iforest`.
 
 ```bash
-# Score a snapshot store and record proposed alerts (nothing is acted on)
-uv run anomaly-detector detect --store data/replay --rows 5 --nulls 5 --quantiles 7 --iforest 0.69
+# Score a snapshot store and record proposed alerts (nothing is acted on). Default thresholds
+# (rows 4.0, nulls 4.5, quantiles 4.5, IF 0.67) were tuned on synthetic seeds 1001 and 1002
+uv run anomaly-detector detect --store data/replay
 
 # Tune thresholds on some generated seeds and evaluate on others (needs data/s<seed> and
 # data/s<seed>-snap from generate + replay); Prophet comparison needs `uv sync --extra prophet`,
