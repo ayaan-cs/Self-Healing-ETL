@@ -88,9 +88,11 @@ def _column_values(col: ColumnSpec, event_day, labels, rng) -> pa.Array:
         in_window = _in_window(event_day, a)
         if a.type == "null_spike":
             null_rate[in_window] = a.magnitude
+        elif col.kind == "count":
+            # Scaling the Poisson rate, not the drawn values, avoids rounding small counts to 0.
+            values[in_window] = rng.poisson(p["lam"] * a.magnitude, size=int(in_window.sum()))
         else:
-            shifted = values[in_window] * a.magnitude
-            values[in_window] = np.round(shifted) if col.kind == "count" else shifted
+            values[in_window] = values[in_window] * a.magnitude
     mask = rng.random(n) < null_rate
     return pa.array(values, mask=mask, type=ARROW_TYPES[col.sql_type])
 

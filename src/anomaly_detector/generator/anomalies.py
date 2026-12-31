@@ -4,6 +4,7 @@ Magnitude meaning by type:
   row_drop, row_spike  - multiplier on the expected daily row count (drop < 1 < spike)
   null_spike           - null rate of the column inside the window
   distribution_shift   - multiplier applied to the column's values inside the window
+                         (for count columns, to the Poisson rate)
   column_*             - none; schema changes persist from start_date to the last day
 """
 

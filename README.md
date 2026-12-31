@@ -51,7 +51,7 @@ TIMESTAMP so the tables load into Postgres unchanged.
 |---|---|---|
 | `row_drop`, `row_spike` | multiplier on expected rows (0.05-0.5, 2-5) | 1-3 days |
 | `null_spike` | null rate inside the window (0.4-0.9) | 1-5 days |
-| `distribution_shift` | multiplier on values (0.3-0.6 or 1.5-3) | 3-14 days |
+| `distribution_shift` | multiplier on values, or on the Poisson rate for counts (0.3-0.6 or 1.5-3) | 3-14 days |
 | `column_added/removed/retyped/renamed` | none | start to last day |
 
 Labels carry `table, column, type, start_date, end_date, magnitude, old_name, new_name,

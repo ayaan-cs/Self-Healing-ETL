@@ -34,16 +34,20 @@ def test_holiday_effect(con, labels, manifest, holiday_dates):
     for spec in manifest["tables"]:
         counts = daily_counts(con, spec["name"])
         clean = clean_counts(con, spec["name"], labels, holiday_dates)
+        ratios = []
         for h in holiday_dates:
             # Same weekday in the surrounding weeks, so seasonality cancels out.
             peers = [
                 clean[d] for k in (-3, -2, -1, 1, 2, 3) if (d := h + timedelta(weeks=k)) in clean
             ]
-            ratio = counts[h] / median(peers)
-            if spec["holiday_multiplier"] < 1:
-                assert ratio < 0.75, (spec["name"], h, ratio)
-            else:
-                assert ratio > 1.15, (spec["name"], h, ratio)
+            ratios.append(counts[h] / median(peers))
+        multiplier = spec["holiday_multiplier"]
+        # Every holiday moves in the expected direction; the typical size matches the spec.
+        if multiplier < 1:
+            assert max(ratios) < 0.85, (spec["name"], ratios)
+        else:
+            assert min(ratios) > 1.0, (spec["name"], ratios)
+        assert abs(median(ratios) / multiplier - 1) < 0.15, (spec["name"], ratios)
 
 
 def test_holiday_labels_match_holidays_library(holiday_dates):

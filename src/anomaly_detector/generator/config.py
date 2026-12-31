@@ -41,6 +41,3 @@ class GeneratorConfig:
     @classmethod
     def from_dict(cls, d: dict) -> "GeneratorConfig":
         return cls(**{**d, "start_date": date.fromisoformat(d["start_date"])})
-
-
-FULL_SCALE = GeneratorConfig(n_tables=50, n_days=365, min_base_rows=200, max_base_rows=2000)

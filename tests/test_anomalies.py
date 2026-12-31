@@ -93,9 +93,12 @@ def test_null_spikes(con, labels):
         assert base_rate < 0.1, (a, base_rate)
 
 
-def test_distribution_shifts(con, labels):
+def test_distribution_shifts(con, labels, manifest):
+    kinds = {(s["name"], c["name"]): c["kind"] for s in manifest["tables"] for c in s["columns"]}
     for a in of_type(labels, "distribution_shift"):
-        (inside, _), (before, _) = window_and_before(con, a, f"median({a['column']})")
+        # Small Poisson counts have discrete medians, so compare their means instead.
+        agg = "avg" if kinds[(a["table"], a["column"])] == "count" else "median"
+        (inside, _), (before, _) = window_and_before(con, a, f"{agg}({a['column']})")
         ratio = inside / before
         m = a["magnitude"]
         assert (ratio > 1.2) if m > 1 else (ratio < 0.8), (a, ratio)
