@@ -128,6 +128,23 @@ def apply_schema_changes(raw: pa.Table, labels: list[AnomalyLabel]) -> pa.Table:
     return table
 
 
+def removed_columns(raw: pa.Table, labels: list[AnomalyLabel]) -> pa.Table | None:
+    """`id` plus each removed column's values from before its removal (NULL from then on).
+
+    This is the pre-drop backup that lets a replay show removed columns with their real data.
+    """
+    removed = [a for a in labels if a.type == "column_removed"]
+    if not removed:
+        return None
+    event_day = raw.column("event_date").to_numpy()
+    table = raw.select(["id"])
+    for a in removed:
+        col = raw.column(a.column)
+        before = pa.array(event_day < np.datetime64(a.start_date))
+        table = table.append_column(a.column, pc.if_else(before, col, pa.nulls(len(col), col.type)))
+    return table
+
+
 def schema_history(
     spec: TableSpec, labels: list[AnomalyLabel], first: date, last: date
 ) -> list[dict]:

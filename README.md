@@ -27,14 +27,15 @@ uv run anomaly-detector summary --out data/full
 Output is seeded (`--seed`, default 42) and deterministic.
 
 ```
-<out>/warehouse.duckdb          one table per source, plus meta.schema_history
+<out>/warehouse.duckdb          one table per source, plus meta.schema_history and archive.*
 <out>/labels/anomalies.parquet  ground-truth anomaly labels (also anomalies.json)
 <out>/labels/holidays.parquet   holiday dates in range (also holidays.json)
 <out>/labels/manifest.json      config and table specs
 ```
 
 Everything under `labels/` is ground truth for evaluation; detectors should read only
-`warehouse.duckdb`. Column types are limited to BIGINT, DOUBLE, VARCHAR, BOOLEAN, DATE and
+`warehouse.duckdb`. Schema changes are placed independently, so a table can get several on the
+same day, including a removal and an addition of the same type. Column types are limited to BIGINT, DOUBLE, VARCHAR, BOOLEAN, DATE and
 TIMESTAMP so the tables load into Postgres unchanged.
 
 ## What is generated
@@ -63,4 +64,6 @@ old_type, new_type`. For renames `column` is the new name.
 after migrations: added columns are NULL before they appeared, removed columns are gone,
 retyped columns are cast for all rows, and renamed columns keep all their data under the new
 name. `meta.schema_history` records each column version with `valid_from`/`valid_to`, so the
-schema as of any day can be reconstructed. Data of removed columns is not retained.
+schema as of any day can be reconstructed. `archive.<table>` keeps each removed column's values
+from before its removal, keyed by `id` (a pre-drop backup), so a replay can show removed columns
+with real data. Detectors should read only the `main` schema.

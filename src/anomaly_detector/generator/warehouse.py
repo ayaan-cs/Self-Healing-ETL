@@ -1,7 +1,8 @@
 """Generate a synthetic warehouse directory and summarize an existing one.
 
 Layout of `out_dir`:
-  warehouse.duckdb          one table per synthetic source table, plus meta.schema_history
+  warehouse.duckdb          one table per synthetic source table, plus meta.schema_history and
+                            archive.<table> (pre-removal values of removed columns, keyed by id)
   labels/anomalies.parquet  ground-truth anomaly labels (same rows in anomalies.json)
   labels/holidays.parquet   holiday dates in range; holiday effects are not anomalies
   labels/manifest.json      generator config and table specs (ground truth, not for detectors)
@@ -22,7 +23,13 @@ import pyarrow.parquet as pq
 from .anomalies import ANOMALY_TYPES, AnomalyLabel, plan_anomalies
 from .config import GeneratorConfig
 from .spec import make_table_specs
-from .tables import apply_schema_changes, build_raw_table, daily_counts, schema_history
+from .tables import (
+    apply_schema_changes,
+    build_raw_table,
+    daily_counts,
+    removed_columns,
+    schema_history,
+)
 
 WAREHOUSE_FILE = "warehouse.duckdb"
 LABEL_SCHEMA = pa.schema(
@@ -99,8 +106,12 @@ def generate(cfg: GeneratorConfig, out_dir: Path) -> list[AnomalyLabel]:
     specs, labels, cal, raw_tables = plan(cfg)
     history: list[dict] = []
     with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE SCHEMA archive")
         for spec, table_labels, raw in raw_tables:
             _write_table(con, spec.name, apply_schema_changes(raw, table_labels))
+            archived = removed_columns(raw, table_labels)
+            if archived is not None:
+                _write_table(con, f"archive.{spec.name}", archived)
             history += schema_history(spec, table_labels, cfg.start_date, cfg.end_date)
         con.execute("CREATE SCHEMA meta")
         _write_table(con, "meta.schema_history", pa.Table.from_pylist(history, HISTORY_SCHEMA))

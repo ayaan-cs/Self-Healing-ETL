@@ -4,6 +4,7 @@ import math
 from datetime import timedelta
 from statistics import mean, median
 
+import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from conftest import CFG, daily_counts, table_columns
@@ -129,6 +130,20 @@ def test_column_removed(con, labels):
         assert len(versions) == 1
         assert versions[0][1] == a["old_type"]
         assert versions[0][4] == a["start_date"] - timedelta(1)
+
+
+def test_removed_columns_keep_pre_removal_values_in_archive(con, labels):
+    _, _, _, raw_tables = plan(CFG)
+    by_table = {spec.name: raw for spec, _, raw in raw_tables}
+    for a in of_type(labels, "column_removed"):
+        raw = by_table[a["table"]]
+        before = pc.less(raw.column("event_date"), pa.scalar(a["start_date"]))
+        expected = pc.if_else(before, raw.column(a["old_name"]), None).combine_chunks()
+        stored = con.sql(
+            f"SELECT {a['old_name']} FROM archive.{a['table']} ORDER BY id"
+        ).to_arrow_table()
+        assert stored.column(0).combine_chunks().equals(expected), a
+        assert pc.count(expected).as_py() > 0
 
 
 def test_column_retyped(con, labels):
