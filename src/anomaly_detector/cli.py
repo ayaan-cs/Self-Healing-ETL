@@ -3,6 +3,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from .anomaly.thresholds import Thresholds
 from .generator.config import GeneratorConfig
 from .generator.warehouse import generate, load_labels, summarize
 
@@ -50,7 +51,36 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("--warehouse", type=Path, default=Path("data/warehouse"))
     rep.add_argument("--store", type=Path, default=Path("data/replay"))
 
+    det = sub.add_parser("detect", help="score metric series and record anomaly alerts")
+    det.add_argument("--store", type=Path, default=Path("data/snapshots"))
+    det.add_argument("--run-id", help="default: detect-<UTC timestamp>")
+    det.add_argument("--country", default="US", help="holiday calendar")
+    det.add_argument("--no-holidays", action="store_true", help="disable holiday handling")
+    th = Thresholds()
+    for name in ("rows", "nulls", "quantiles"):
+        det.add_argument(f"--{name}", type=float, default=getattr(th, name), help="|z| threshold")
+    det.add_argument("--iforest", type=float, default=th.iforest, help="IF score threshold")
+
+    exp = sub.add_parser("anomaly-eval", help="tune and evaluate the anomaly detectors")
+    exp.add_argument("--tune", nargs="+", type=int, required=True, help="seeds under --data")
+    exp.add_argument("--eval", nargs="+", type=int, required=True, help="seeds under --data")
+    exp.add_argument("--data", type=Path, default=Path("data"), help="holds s<seed>, s<seed>-snap")
+    exp.add_argument("--out", type=Path, default=Path("data/phase3"))
+    exp.add_argument("--no-prophet", action="store_true")
+
     args = parser.parse_args(argv)
+    if args.command == "detect":
+        return _detect(args)
+    if args.command == "anomaly-eval":
+        from .anomaly.experiment import run
+
+        def sets(seeds):
+            return [(f"s{n}", args.data / f"s{n}", args.data / f"s{n}-snap") for n in seeds]
+
+        result = run(sets(args.tune), sets(args.eval), args.out, prophet=not args.no_prophet)
+        print(json.dumps(result["thresholds"]))
+        print(json.dumps(result["eval"]["holidays"]["pooled"]["overall"]))
+        return print(f"Report written to {args.out / 'phase3_report.json'}")
     if args.command == "snapshot":
         return _snapshot(args)
     if args.command == "approve":
@@ -114,6 +144,21 @@ def _snapshot(args) -> None:
         for e in events or []:
             print(f"{table}: {e.certainty} {e.kind} {e.column} (schema {sid}) {e.evidence}")
     print(f"Snapshot {run_id} of {len(results)} tables written to {args.store}")
+
+
+def _detect(args) -> None:
+    from .anomaly.detect import alerts_from, record_alerts, score_store
+    from .anomaly.stl import StlConfig
+    from .snapshots.store import SnapshotStore
+
+    run_id = args.run_id or datetime.now(UTC).strftime("detect-%Y%m%dT%H%M%SZ")
+    cfg = StlConfig(holiday_handling=not args.no_holidays)
+    th = Thresholds(args.rows, args.nulls, args.quantiles, args.iforest)
+    alerts = alerts_from(score_store(args.store, cfg, args.country), th)
+    path = record_alerts(SnapshotStore(args.store), alerts, run_id)
+    for (detector, family), n in alerts.groupby(["detector", "family"]).size().items():
+        print(f"{detector} {family}: {n} alerts")
+    print(f"{len(alerts)} proposed alerts recorded to {path} (nothing acted on)")
 
 
 def _replay(args) -> None:
