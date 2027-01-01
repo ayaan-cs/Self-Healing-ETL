@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: lint-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: etl_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d etl_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      POSTGRES_TEST_DSN: postgresql://postgres:postgres@localhost:5432/etl_test
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Branches without a Python project yet (e.g. the bootstrap main) pass with a notice.
+      - name: Detect Python project
+        id: project
+        run: |
+          if [ -f pyproject.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No pyproject.toml on this ref; skipping uv, ruff and pytest."
+          fi
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.project.outputs.present == 'true'
+        with:
+          version: "0.14.0"
+          python-version: "3.12"
+          enable-cache: true
+          ignore-nothing-to-cache: true
+
+      - name: Install dependencies
+        if: steps.project.outputs.present == 'true'
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        if: steps.project.outputs.present == 'true'
+        run: uv run --frozen ruff check .
+
+      - name: Ruff format
+        if: steps.project.outputs.present == 'true'
+        run: uv run --frozen ruff format --check .
+
+      - name: Pytest
+        if: steps.project.outputs.present == 'true'
+        run: |
+          set +e
+          uv run --frozen pytest -ra
+          rc=$?
+          if [ "$rc" -eq 5 ]; then
+            echo "::notice::pytest collected no tests."
+            exit 0
+          fi
+          exit "$rc"
