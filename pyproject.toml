@@ -12,6 +12,8 @@ dependencies = [
     "pandera==0.37.1",
     "psycopg[binary]==3.3.11",
     "pyarrow==26.0.1",
+    "scikit-learn==1.10.0",
+    "statsmodels==0.15.0",
 ]
 
 [project.scripts]
@@ -20,6 +22,12 @@ anomaly-detector = "anomaly_detector.cli:main"
 [project.optional-dependencies]
 snowflake = [
     "snowflake-connector-python==5.4.0",
+]
+prophet = [
+    "prophet==1.6.0",
+]
+report = [
+    "matplotlib==3.11.2",
 ]
 
 [dependency-groups]

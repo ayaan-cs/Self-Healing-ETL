@@ -1,7 +1,8 @@
 # Self-Healing-ETL
 
 Pipeline anomaly and schema drift detector. Phase 1 is the synthetic warehouse generator used
-to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drift detection.
+to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drift detection;
+Phase 3 adds metric anomaly detection on the snapshots.
 
 ## Setup
 
@@ -114,3 +115,43 @@ false rename, as it would in a live warehouse.
 `snapshot`, `proposals` and `approve` default to `--store data/snapshots`. Postgres tests run
 when `POSTGRES_TEST_DSN` points at a database they may create a `snapshot_test` schema in, and
 are skipped otherwise.
+
+## Metric anomaly detection (Phase 3)
+
+Every snapshot metric becomes a daily series: log row count per table, and per column the null
+rate plus, for numeric columns, the median and IQR. Each series gets a causal forecast and a
+robust z-score (`anomaly/stl.py`):
+
+- Every 7 days, STL (period 7, robust) is fit on the last 56 days of *cleaned* history; with
+  two or more years of history MSTL adds a 365-day component. Days are forecast as the last
+  trend value plus the same weekday's seasonal value.
+- The scale is the MAD of the series' own past out-of-sample forecast errors, floored. Column
+  metrics are scaled by sampling noise (errors x sqrt(rows)), and integer-like quantiles by
+  their step size. z = (value - forecast) / scale; the first 14 scored days are suppressed.
+- Days with |z| > 4, holidays and missing days are replaced by their forecast in the history
+  used for later fits; after 14 consecutive such days the new level is accepted.
+- Holidays come from the `holidays` calendar (`--country`, default US). Each series learns its
+  own holiday offset from past holidays; its first holiday is suppressed.
+
+An alert fires when |z| reaches the family threshold (`--rows`, `--nulls`, `--quantiles`).
+IsolationForest (`anomaly/iforest.py`) scores each table-day's vector of z-scores (row z, the
+largest null / median / IQR |z|, mean |z| and the share above 2), refit weekly on the trailing
+84 non-holiday days, and alerts at `--iforest`.
+
+```bash
+# Score a snapshot store and record proposed alerts (nothing is acted on). Default thresholds
+# (rows 4.0, nulls 4.5, quantiles 4.5, IF 0.67) were tuned on synthetic seeds 1001 and 1002
+uv run anomaly-detector detect --store data/replay
+
+# Tune thresholds on some generated seeds and evaluate on others (needs data/s<seed> and
+# data/s<seed>-snap from generate + replay); Prophet comparison needs `uv sync --extra prophet`,
+# the reliability plot `--extra report`
+uv run anomaly-detector anomaly-eval --tune 1001 1002 --eval 42 7 123 2942 --out data/phase3
+```
+
+```
+<store>/anomaly/alerts-<run_id>.parquet  proposed alerts; a repeated run id raises FileExistsError
+<out>/phase3_report.json                 per-type precision/recall, false alerts/week, time to detect
+<out>/threshold_sweep.csv                recall and false alerts/week per threshold (tuning seeds)
+<out>/reliability.png                    calibration of P(anomaly | |z|) on the evaluation seeds
+```
