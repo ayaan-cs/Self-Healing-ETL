@@ -96,7 +96,10 @@ jobs:
 
       - name: Build the images and start the stack
         run: |
-          echo "APPROVAL_TOKEN_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          # GITHUB_ENV only reaches later steps, so export it for this step too.
+          APPROVAL_TOKEN_SECRET=$(openssl rand -hex 32)
+          echo "APPROVAL_TOKEN_SECRET=$APPROVAL_TOKEN_SECRET" >> "$GITHUB_ENV"
+          export APPROVAL_TOKEN_SECRET
           docker compose up -d --build --wait
 
       - name: Check the approval app, the Prefect server and the served deployments
@@ -104,7 +107,16 @@ jobs:
           curl -fsS http://127.0.0.1:8000/health
           curl -fsS http://127.0.0.1:4200/api/health
           curl -fsS -o /dev/null http://127.0.0.1:4200/
-          docker compose exec -T detector prefect deployment ls | tee deployments.txt
+          # The detector has no health check; flows-serve needs a few seconds to register.
+          for i in $(seq 1 30); do
+            docker compose exec -T detector prefect deployment ls > deployments.txt
+            if grep -q "detect-and-propose/detect" deployments.txt &&
+               grep -q "apply-approved-actions/apply" deployments.txt; then
+              break
+            fi
+            sleep 2
+          done
+          cat deployments.txt
           grep -q "detect-and-propose/detect" deployments.txt
           grep -q "apply-approved-actions/apply" deployments.txt
 
