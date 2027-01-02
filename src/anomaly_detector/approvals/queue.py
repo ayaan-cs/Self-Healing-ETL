@@ -60,13 +60,18 @@ CREATE TABLE IF NOT EXISTS action_runs (
     detail       TEXT NOT NULL,
     UNIQUE (decision_seq, event)
 );
+CREATE TABLE IF NOT EXISTS notifications (
+    proposal_id TEXT PRIMARY KEY REFERENCES proposals (proposal_id),
+    notified_at TEXT NOT NULL,
+    channel     TEXT NOT NULL CHECK (channel IN ('dry-run', 'sent'))
+);
 CREATE INDEX IF NOT EXISTS proposals_subject ON proposals (subject);
 CREATE INDEX IF NOT EXISTS proposals_expires ON proposals (expires_at);
 """
 APPEND_ONLY = [
     f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op} BEFORE {op.upper()} ON {table} "
     f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;"
-    for table in ("proposals", "decisions", "action_runs")
+    for table in ("proposals", "decisions", "action_runs", "notifications")
     for op in ("update", "delete")
 ]
 
@@ -306,6 +311,26 @@ class ApprovalQueue:
             if events != {"claimed"}:
                 raise QueueError(f"decision {decision_seq} has run events {sorted(events)}")
             self._log_run(con, decision_seq, "succeeded" if ok else "failed", runner, detail, now)
+
+    def unnotified(self, now: datetime | None = None) -> list[dict]:
+        """Pending proposals whose digest message has not been delivered yet, oldest first."""
+        with self._tx(now or utcnow()) as con:
+            rows = con.execute(
+                SELECT + "LEFT JOIN notifications n USING (proposal_id) "
+                "WHERE d.proposal_id IS NULL AND n.proposal_id IS NULL ORDER BY p.rowid"
+            ).fetchall()
+        return [_proposal(r) for r in rows]
+
+    def mark_notified(
+        self, proposal_ids: list[str], channel: str, now: datetime | None = None
+    ) -> None:
+        now = now or utcnow()
+        with self._tx(now) as con:
+            con.executemany(
+                "INSERT OR IGNORE INTO notifications (proposal_id, notified_at, channel) "
+                "VALUES (?, ?, ?)",
+                [(pid, _ts(now), channel) for pid in proposal_ids],
+            )
 
     def action_runs(self, now: datetime | None = None) -> list[dict]:
         with self._tx(now or utcnow()) as con:

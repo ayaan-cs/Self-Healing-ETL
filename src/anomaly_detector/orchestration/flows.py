@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 from prefect import flow, get_run_logger, serve, task
+from prefect.deployments.runner import EntrypointType
 
 from ..anomaly.detect import alerts_from, record_alerts, score_store
 from ..anomaly.evaluate import Label, report, windowed_labels
@@ -27,7 +28,7 @@ from ..approvals.queue import AlreadyClaimed, ApprovalQueue, NewProposal
 from ..generator.warehouse import load_labels
 from ..snapshots.store import SnapshotStore
 from .actions import HANDLERS, ActionContext
-from .notify import SlackNotifier, digest_messages, review_links
+from .notify import PER_MESSAGE, SlackNotifier, digest_messages, review_links
 from .registry import CHAMPION, MODEL, Registry, champion_thresholds
 
 DEFAULT_BUDGET = 5.0  # false alerts per week across a 50-table warehouse (Phase 3)
@@ -72,11 +73,12 @@ def ingest_task(db: str, store: str, expire_days: float, allow_replay: bool) -> 
 
 
 @task
-def notify_task(db: str, proposal_ids: list[str], send: bool, outbox: str, base_url: str,
-                reviewer: str | None, link_ttl_hours: float) -> list[str]:  # fmt: skip
+def notify_task(db: str, send: bool, outbox: str, base_url: str, reviewer: str | None,
+                link_ttl_hours: float) -> list[str]:  # fmt: skip
+    """Send every pending proposal not yet notified, including any a failed earlier send left."""
     queue = ApprovalQueue(Path(db))
     now = datetime.now(UTC)
-    pending = [p for pid in proposal_ids if (p := queue.get(pid, now))["state"] == "pending"]
+    pending = queue.unnotified(now)
     if not pending:
         return []
     links = {}
@@ -87,7 +89,12 @@ def notify_task(db: str, proposal_ids: list[str], send: bool, outbox: str, base_
             for p in pending
         }
     notifier = SlackNotifier(Path(outbox), send=send)
-    return [notifier.send(m) for m in digest_messages(pending, links)]
+    sent = []
+    for i, message in enumerate(digest_messages(pending, links)):
+        sent.append(notifier.send(message))
+        chunk = pending[i * PER_MESSAGE : (i + 1) * PER_MESSAGE]
+        queue.mark_notified([p["proposal_id"] for p in chunk], sent[-1], now)
+    return sent
 
 
 @flow(name="detect-and-propose")
@@ -119,8 +126,10 @@ def detect_flow(
         snapshotted = snapshot_task(store, day, run_id, duckdb, postgres, source_schema)
     th, version = champion_thresholds(Registry(Path(registry)) if registry else None)
     alerts = detect_task(store, asdict(th), country, run_id)
+    if send:
+        SlackNotifier(Path(outbox), send=True)  # refuse a bad webhook before recording anything
     new = ingest_task(db, store, expire_days, allow_replay)
-    sent = notify_task(db, new, send, outbox, base_url, reviewer, link_ttl_hours)
+    sent = notify_task(db, send, outbox, base_url, reviewer, link_ttl_hours)
     summary = {
         "run_id": run_id,
         "tables_snapshotted": snapshotted,
@@ -267,6 +276,16 @@ def serve_flows(
 ) -> None:
     """Serve both flows from this process; apply has no schedule unless `apply_interval` is set."""
     serve(
-        detect_flow.to_deployment(name="detect", cron=detect_cron, parameters=detect_params),
-        apply_flow.to_deployment(name="apply", interval=apply_interval, parameters=apply_params),
+        detect_flow.to_deployment(
+            name="detect",
+            cron=detect_cron,
+            parameters=detect_params,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+        ),
+        apply_flow.to_deployment(
+            name="apply",
+            interval=apply_interval,
+            parameters=apply_params,
+            entrypoint_type=EntrypointType.MODULE_PATH,
+        ),
     )

@@ -218,6 +218,10 @@ signed for that person. A link opens the API's `/review/<id>` page, which keeps 
 URL fragment, so the token never reaches a server log. Opening a link records nothing: the
 reviewer enters a reason and confirms.
 
+A proposal counts as notified only after its message was delivered (dry run or sent). If a send
+fails, the proposals stay recorded and the next detect run notifies them. `--send` with a missing
+or non-https `SLACK_WEBHOOK_URL` stops before anything is recorded.
+
 The model registry (`orchestration/registry.py`) is SQLite: insert-only `model_versions` and
 `alias_log` tables. An alias such as `champion` can only move through the apply flow, from a
 person's token-signed approval of a `promote_model` proposal naming that exact version. The

@@ -123,6 +123,7 @@ def test_detect_flow_records_proposals_notifies_in_dry_run_and_acts_on_nothing(
         allow_replay=True, outbox=str(outbox),
     )  # fmt: skip
     assert again["new_proposals"] == 0
+    assert again["slack"] == []
     assert queue.action_runs() == []
 
 
@@ -144,6 +145,53 @@ def test_cli_flows_serve_schedules_detect_only(monkeypatch, tmp_path):
     assert apply.schedules == []
     assert detect.parameters["send"] is False
     assert detect.parameters["reviewer"] == "alice"
+
+
+def test_failed_send_leaves_proposals_for_the_next_run_to_notify(
+    replayed, tmp_path, secret, no_side_effects, monkeypatch
+):
+    db, outbox = tmp_path / "q.db", tmp_path / "outbox.jsonl"
+    args = dict(store=str(replayed / "w-snap"), db=str(db), allow_replay=True, outbox=str(outbox))
+
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    with pytest.raises(RuntimeError, match="SLACK_WEBHOOK_URL"):
+        flows.detect_flow(**args, run_id="flow-refused", send=True)
+    assert not db.exists() or ApprovalQueue(db).list_proposals(limit=1000) == []
+
+    working = SlackNotifier.send
+
+    def broken(self, payload):
+        raise RuntimeError("webhook unreachable")
+
+    monkeypatch.setattr(SlackNotifier, "send", broken)
+    with pytest.raises(RuntimeError, match="webhook unreachable"):
+        flows.detect_flow(**args, run_id="flow-broken")
+    queue = ApprovalQueue(db)
+    pending = [p for p in queue.list_proposals(limit=1000) if p["state"] == "pending"]
+    assert pending
+    assert queue.unnotified() == pending
+
+    monkeypatch.setattr(SlackNotifier, "send", working)
+    again = flows.detect_flow(**args, run_id="flow-retry")
+    assert again["new_proposals"] == 0
+    assert again["slack"] == ["dry-run"] * -(-len(pending) // PER_MESSAGE)
+    assert queue.unnotified() == []
+    assert flows.detect_flow(**args, run_id="flow-after")["slack"] == []
+
+
+def test_served_deployment_entrypoints_load_as_modules(monkeypatch):
+    """Prefect runs a scheduled deployment by loading its entrypoint; relative imports must work."""
+    from prefect.flows import load_flow_from_entrypoint
+
+    served = []
+    monkeypatch.setattr(flows, "serve", lambda *deployments: served.extend(deployments))
+    flows.serve_flows({"db": "q.db"}, {"db": "q.db"}, "0 7 * * *", None)
+    assert [d.entrypoint for d in served] == [
+        "anomaly_detector.orchestration.flows.detect_flow",
+        "anomaly_detector.orchestration.flows.apply_flow",
+    ]
+    for deployment, flow in zip(served, (flows.detect_flow, flows.apply_flow), strict=True):
+        assert load_flow_from_entrypoint(deployment.entrypoint).name == flow.name
 
 
 def test_apply_deployment_has_no_schedule_by_default():
