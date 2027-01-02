@@ -71,14 +71,15 @@ def ingest(
     store_root: Path,
     now: datetime | None = None,
     allow_replay: bool = False,
-) -> dict[str, int]:
-    """Record every open proposal of the store; returns how many were new per source."""
+) -> dict[str, list[str]]:
+    """Record every open proposal of the store; returns the ids of the new ones per source."""
     store = SnapshotStore(store_root)
     if store.is_replay() and not allow_replay:
         raise ValueError(f"{store_root} is a replay store; pass allow_replay for a demo queue")
     now = now or utcnow()
-    counts = {"drift": 0, "anomaly": 0}
+    new = {"drift": [], "anomaly": []}
     for p in drift_proposals(store) + anomaly_proposals(store):
-        if queue.add(p, now) is not None:
-            counts[p.source] += 1
-    return counts
+        pid = queue.add(p, now)
+        if pid is not None:
+            new[p.source].append(pid)
+    return new

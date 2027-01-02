@@ -3,7 +3,9 @@
 Pipeline anomaly and schema drift detector. Phase 1 is the synthetic warehouse generator used
 to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drift detection;
 Phase 3 adds metric anomaly detection on the snapshots; Phase 4 adds a human approval queue
-that records decisions on those proposals (and runs nothing).
+that records decisions on those proposals (and runs nothing); Phase 5 adds Prefect flows that
+propose, Slack alerts with signed review links, and a model registry, with actions run only from
+logged human approvals.
 
 ## Setup
 
@@ -187,3 +189,48 @@ Read endpoints: `GET /health`, `/proposals?state=`, `/proposals/{id}`, `/decisio
 endpoints: `POST /proposals/{id}/approve` and `/reject` with `{"token", "reason"}`. A bad,
 tampered or expired token returns 401, a reused token or a proposal that isn't pending returns
 409, and an unknown proposal returns 404.
+
+## Flows, Slack alerts and the model registry (Phase 5)
+
+Prefect OSS flows (`orchestration/flows.py`) keep detection and action apart:
+
+- **`detect-and-propose`** can snapshot a source first (`--duckdb` / `--postgres`). It then scores
+  the store with the champion thresholds, records alerts, puts the new proposals in the queue,
+  sends a Slack digest and exits. It never waits for or acts on a decision.
+- **`compare-and-propose-promotion`** scores a candidate threshold set against the champion on
+  labeled synthetic warehouses and registers the candidate with its metrics. If the candidate
+  loses no recall, stays within the false-alert budget and is strictly better on one of the two,
+  the flow proposes promoting it. It never moves an alias.
+- **`apply-approved-actions`** runs the action of each decision a person approved with a signed
+  token, once each. It logs claimed, succeeded or failed in the queue's insert-only
+  `action_runs` table, and it doesn't retry a failed action. The actions:
+  - Accepting a schema change approves that schema as the table's baseline (Phase 2).
+  - Confirming an anomaly appends it to `<store>/anomaly/confirmed.jsonl`.
+  - Promoting a model points the registry alias at the proposed version.
+
+  Decisions made by `system` (expired or superseded) and decisions without a token never run.
+
+Slack alerts (`orchestration/notify.py`) are a **dry run by default**: payloads go to `--outbox`
+as JSON lines and nothing is sent. `--send` posts to the incoming webhook in
+`SLACK_WEBHOOK_URL`, at most 1 message per second, and waits for `Retry-After` on a 429. Each
+message lists up to 10 proposals. With `--reviewer`, each proposal gets Approve and Reject links
+signed for that person. A link opens the API's `/review/<id>` page, which keeps the token in the
+URL fragment, so the token never reaches a server log. Opening a link records nothing: the
+reviewer enters a reason and confirms.
+
+The model registry (`orchestration/registry.py`) is SQLite: insert-only `model_versions` and
+`alias_log` tables. An alias such as `champion` can only move through the apply flow, from a
+person's token-signed approval of a `promote_model` proposal naming that exact version. The
+detect flow uses the champion's thresholds, or the defaults while no champion is set.
+
+```bash
+export APPROVAL_TOKEN_SECRET=...   # as in Phase 4
+uv run anomaly-detector flow-detect --store data/snapshots --reviewer alice     # dry-run Slack
+uv run anomaly-detector flow-compare --seeds s42 s7 --scores-dir data/phase3 --by alice \
+    --rows 4.5 --nulls 5.0 --quantiles 5.0 --iforest 0.7
+uv run anomaly-detector serve          # reviewers approve or reject from the links
+uv run anomaly-detector flow-apply     # runs approved actions once each
+uv run anomaly-detector flows-serve --reviewer alice   # daily detect at 07:00 UTC; apply is manual
+```
+
+The flow commands set `PREFECT_SERVER_ANALYTICS_ENABLED=false` unless you set it yourself.

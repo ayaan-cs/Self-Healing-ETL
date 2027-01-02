@@ -8,6 +8,8 @@ import pytest
 from anomaly_detector.generator.config import GeneratorConfig
 from anomaly_detector.generator.warehouse import WAREHOUSE_FILE, generate
 
+os.environ.setdefault("PREFECT_SERVER_ANALYTICS_ENABLED", "false")
+
 # Override to check the statistical tolerances hold beyond the default seed.
 CFG = GeneratorConfig(seed=int(os.environ.get("GENERATOR_TEST_SEED", "42")))
 

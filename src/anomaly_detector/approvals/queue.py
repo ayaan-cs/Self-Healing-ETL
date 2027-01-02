@@ -8,6 +8,10 @@ by "system" with the reason, so the log alone answers who decided, when and why.
 
 Every write runs in its own BEGIN IMMEDIATE transaction on a fresh connection, so API threads and
 other processes can share one database file.
+
+`action_runs` (also insert-only) is where the separate action flows record that they claimed,
+finished or failed the action of an approved decision; a decision can be claimed only once.
+Only decisions a person approved with a token are eligible (`approved_actions`).
 """
 
 import hashlib
@@ -19,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-SOURCES = ("drift", "anomaly")
+SOURCES = ("drift", "anomaly", "model")
 STATES = ("pending", "approved", "rejected", "expired", "superseded")
 DEFAULT_EXPIRY = timedelta(days=7)
 SYSTEM = "system"
@@ -27,7 +31,7 @@ SYSTEM = "system"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS proposals (
     proposal_id TEXT PRIMARY KEY,
-    source      TEXT NOT NULL CHECK (source IN ('drift', 'anomaly')),
+    source      TEXT NOT NULL CHECK (source IN ('drift', 'anomaly', 'model')),
     source_ref  TEXT NOT NULL,
     subject     TEXT NOT NULL,
     table_name  TEXT NOT NULL,
@@ -47,13 +51,22 @@ CREATE TABLE IF NOT EXISTS decisions (
     reason      TEXT NOT NULL CHECK (length(trim(reason)) > 0),
     token_id    TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS action_runs (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_seq INTEGER NOT NULL REFERENCES decisions (seq),
+    event        TEXT NOT NULL CHECK (event IN ('claimed', 'succeeded', 'failed')),
+    at           TEXT NOT NULL,
+    runner       TEXT NOT NULL,
+    detail       TEXT NOT NULL,
+    UNIQUE (decision_seq, event)
+);
 CREATE INDEX IF NOT EXISTS proposals_subject ON proposals (subject);
 CREATE INDEX IF NOT EXISTS proposals_expires ON proposals (expires_at);
 """
 APPEND_ONLY = [
     f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op} BEFORE {op.upper()} ON {table} "
     f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;"
-    for table in ("proposals", "decisions")
+    for table in ("proposals", "decisions", "action_runs")
     for op in ("update", "delete")
 ]
 
@@ -83,9 +96,13 @@ class TokenAlreadyUsed(QueueError):
     pass
 
 
+class AlreadyClaimed(QueueError):
+    pass
+
+
 @dataclass(frozen=True)
 class NewProposal:
-    source: str  # drift | anomaly
+    source: str  # drift | anomaly | model
     source_ref: str  # identifies the proposal in its source; re-adding it is a no-op
     subject: str  # a newer proposal on the same subject supersedes a pending older one
     table: str
@@ -116,6 +133,14 @@ class ApprovalQueue:
             mode = con.execute("PRAGMA journal_mode = WAL").fetchone()[0]
             if mode != "wal":
                 raise RuntimeError(f"could not enable WAL on {self.path} (got {mode!r})")
+            existing = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proposals'"
+            ).fetchone()
+            if existing and "'model'" not in existing[0]:
+                raise RuntimeError(
+                    f"{self.path} was created by the Phase 4 queue, which has no 'model' source; "
+                    "start a new queue file (SQLite can't change a CHECK constraint in place)"
+                )
             con.executescript(SCHEMA + "\n".join(APPEND_ONLY))
         finally:
             con.close()
@@ -240,6 +265,71 @@ class ApprovalQueue:
         with self._tx(now or utcnow()) as con:
             rows = con.execute("SELECT * FROM decisions ORDER BY seq DESC LIMIT ?", (limit,))
             return [dict(r) for r in rows]
+
+    def human_approval(self, decision_seq: int, now: datetime | None = None) -> dict | None:
+        """The decision with its proposal, if a person approved it with a token; else None."""
+        with self._tx(now or utcnow()) as con:
+            row = con.execute(HUMAN_APPROVALS + "AND d.seq = ?", (decision_seq,)).fetchone()
+        return None if row is None else _approval(row)
+
+    def approved_actions(self, now: datetime | None = None) -> list[dict]:
+        """Human approvals whose action no flow has claimed yet, oldest first."""
+        with self._tx(now or utcnow()) as con:
+            rows = con.execute(
+                HUMAN_APPROVALS + "AND NOT EXISTS (SELECT 1 FROM action_runs r "
+                "WHERE r.decision_seq = d.seq AND r.event = 'claimed') ORDER BY d.seq"
+            ).fetchall()
+        return [_approval(r) for r in rows]
+
+    def claim(self, decision_seq: int, runner: str, now: datetime | None = None) -> None:
+        """Claim an approved decision's action for one run; raises AlreadyClaimed otherwise."""
+        now = now or utcnow()
+        with self._tx(now) as con:
+            if con.execute(HUMAN_APPROVALS + "AND d.seq = ?", (decision_seq,)).fetchone() is None:
+                raise QueueError(f"decision {decision_seq} is not a person's approval")
+            try:
+                self._log_run(con, decision_seq, "claimed", runner, "", now)
+            except sqlite3.IntegrityError:
+                raise AlreadyClaimed(decision_seq) from None
+
+    def finish(
+        self, decision_seq: int, ok: bool, runner: str, detail: str, now: datetime | None = None
+    ) -> None:
+        now = now or utcnow()
+        with self._tx(now) as con:
+            events = {
+                r[0]
+                for r in con.execute(
+                    "SELECT event FROM action_runs WHERE decision_seq = ?", (decision_seq,)
+                )
+            }
+            if events != {"claimed"}:
+                raise QueueError(f"decision {decision_seq} has run events {sorted(events)}")
+            self._log_run(con, decision_seq, "succeeded" if ok else "failed", runner, detail, now)
+
+    def action_runs(self, now: datetime | None = None) -> list[dict]:
+        with self._tx(now or utcnow()) as con:
+            return [dict(r) for r in con.execute("SELECT * FROM action_runs ORDER BY seq")]
+
+    @staticmethod
+    def _log_run(con, decision_seq, event, runner, detail, now) -> None:
+        con.execute(
+            "INSERT INTO action_runs (decision_seq, event, at, runner, detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (decision_seq, event, _ts(now), runner, detail),
+        )
+
+
+HUMAN_APPROVALS = """
+SELECT d.seq AS decision_seq, d.proposal_id, d.actor, d.decided_at, d.reason, d.token_id,
+       p.source, p.action, p.table_name, p.summary, p.details
+FROM decisions d JOIN proposals p USING (proposal_id)
+WHERE d.state = 'approved' AND d.actor != 'system' AND d.token_id IS NOT NULL
+"""
+
+
+def _approval(row: sqlite3.Row) -> dict:
+    return {**dict(row), "details": json.loads(row["details"])}
 
 
 def _proposal(row: sqlite3.Row) -> dict:

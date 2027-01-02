@@ -93,6 +93,10 @@ def store(tmp_path):
     return store
 
 
+def counts(new: dict[str, list[str]]) -> dict[str, int]:
+    return {k: len(v) for k, v in new.items()}
+
+
 def tree_digest(root: Path) -> dict[str, str]:
     return {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -383,7 +387,7 @@ def test_api_module_loads_no_detector_store_or_orchestration_code():
 
 def test_decisions_change_nothing_but_the_decision_log(tmp_path, store, monkeypatch, clock):
     queue = ApprovalQueue(tmp_path / "q.db")
-    assert ingest(queue, store.root, T0) == {"drift": 2, "anomaly": 2}
+    assert counts(ingest(queue, store.root, T0)) == {"drift": 2, "anomaly": 2}
     before_store, before_tables = tree_digest(store.root), table_counts(queue)
 
     def forbidden(*args, **kwargs):
@@ -428,8 +432,8 @@ def test_decisions_change_nothing_but_the_decision_log(tmp_path, store, monkeypa
 def test_ingest_records_drift_and_alerts_once_and_reads_the_store_only(tmp_path, store):
     queue = ApprovalQueue(tmp_path / "q.db")
     before = tree_digest(store.root)
-    assert ingest(queue, store.root, T0) == {"drift": 2, "anomaly": 2}
-    assert ingest(queue, store.root, T0) == {"drift": 0, "anomaly": 0}
+    assert counts(ingest(queue, store.root, T0)) == {"drift": 2, "anomaly": 2}
+    assert counts(ingest(queue, store.root, T0)) == {"drift": 0, "anomaly": 0}
     assert tree_digest(store.root) == before
     by_source = {}
     for p in queue.list_proposals(now=T0):
@@ -446,7 +450,7 @@ def test_ingest_refuses_a_replay_store_unless_asked(tmp_path):
     queue = ApprovalQueue(tmp_path / "q.db")
     with pytest.raises(ValueError, match="replay store"):
         ingest(queue, store.root)
-    assert ingest(queue, store.root, allow_replay=True) == {"drift": 0, "anomaly": 0}
+    assert counts(ingest(queue, store.root, allow_replay=True)) == {"drift": 0, "anomaly": 0}
 
 
 def test_cli_token_then_api_decision(tmp_path, store, monkeypatch, capsys):
