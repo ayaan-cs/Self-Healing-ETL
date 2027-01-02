@@ -83,3 +83,40 @@ jobs:
             exit 0
           fi
           exit "$rc"
+
+  compose:
+    name: compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images and start the stack
+        run: |
+          echo "APPROVAL_TOKEN_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          docker compose up -d --build --wait
+
+      - name: Check the approval app, the Prefect server and the served deployments
+        run: |
+          curl -fsS http://127.0.0.1:8000/health
+          curl -fsS http://127.0.0.1:4200/api/health
+          curl -fsS -o /dev/null http://127.0.0.1:4200/
+          docker compose exec -T detector prefect deployment ls | tee deployments.txt
+          grep -q "detect-and-propose/detect" deployments.txt
+          grep -q "apply-approved-actions/apply" deployments.txt
+
+      - name: Run the detect deployment once against an empty store
+        run: |
+          docker compose exec -T detector prefect deployment run detect-and-propose/detect --watch
+          docker compose exec -T detector anomaly-detector queue-list --db /data/approvals.db
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
