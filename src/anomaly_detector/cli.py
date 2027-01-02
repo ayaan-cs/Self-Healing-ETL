@@ -7,6 +7,8 @@ from .anomaly.thresholds import Thresholds
 from .generator.config import GeneratorConfig
 from .generator.warehouse import generate, load_labels, summarize
 
+WEBHOOK_HELP = "Slack (needs SLACK_WEBHOOK_URL); default is a dry run to --outbox"
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="anomaly-detector")
@@ -97,7 +99,48 @@ def main(argv: list[str] | None = None) -> None:
         "--allow-remote", action="store_true", help="required to bind a non-loopback address"
     )
 
+    def detect_flow_args(p):
+        p.add_argument("--store", default="data/snapshots")
+        p.add_argument("--db", default="data/approvals.db")
+        p.add_argument("--registry", default="data/registry.db")
+        p.add_argument("--reviewer", help="issue signed review links to this person")
+        p.add_argument("--base-url", default="http://127.0.0.1:8000", help="approval API URL")
+        p.add_argument("--send", action="store_true", help=f"post to {WEBHOOK_HELP}")
+        p.add_argument("--outbox", default="data/slack-outbox.jsonl", help="dry-run output")
+
+    fdet = sub.add_parser("flow-detect", help="run the detect-and-propose flow once, then exit")
+    detect_flow_args(fdet)
+    src = fdet.add_mutually_exclusive_group()
+    src.add_argument("--duckdb", help="snapshot this DuckDB file first")
+    src.add_argument("--postgres", help="snapshot this Postgres database first")
+    fdet.add_argument("--allow-replay", action="store_true")
+
+    fapp = sub.add_parser("flow-apply", help="run the actions of approved decisions, once each")
+    fapp.add_argument("--db", default="data/approvals.db")
+    fapp.add_argument("--store", default="data/snapshots")
+    fapp.add_argument("--registry", default="data/registry.db")
+
+    fcmp = sub.add_parser("flow-compare", help="compare a threshold set with the champion")
+    fcmp.add_argument("--db", default="data/approvals.db")
+    fcmp.add_argument("--registry", default="data/registry.db")
+    fcmp.add_argument("--data", default="data", help="holds <seed> and <seed>-snap")
+    fcmp.add_argument("--seeds", nargs="+", required=True, help="e.g. s42 s7")
+    fcmp.add_argument("--scores-dir", help="cached scores-<seed>-holidays.parquet")
+    fcmp.add_argument("--by", required=True, help="who proposes the candidate")
+    fcmp.add_argument("--budget", type=float, default=5.0, help="false alerts per week")
+    for name in ("rows", "nulls", "quantiles", "iforest"):
+        fcmp.add_argument(f"--{name}", type=float, default=getattr(th, name))
+
+    fsrv = sub.add_parser("flows-serve", help="serve the detect and apply flows with Prefect")
+    detect_flow_args(fsrv)
+    fsrv.add_argument("--detect-cron", default="0 7 * * *", help="UTC cron for detection")
+    fsrv.add_argument(
+        "--apply-every-minutes", type=float, help="schedule the apply flow (default: manual)"
+    )
+
     args = parser.parse_args(argv)
+    if args.command.startswith("flow"):
+        return _flows(args)
     if args.command.startswith("queue-") or args.command == "serve":
         return _approvals(args)
     if args.command == "detect":
@@ -192,6 +235,43 @@ def _detect(args) -> None:
     print(f"{len(alerts)} proposed alerts recorded to {path} (nothing acted on)")
 
 
+def _flows(args) -> None:
+    import os
+
+    # Prefect's server sends anonymous usage data on startup unless this is off.
+    os.environ.setdefault("PREFECT_SERVER_ANALYTICS_ENABLED", "false")
+    from .orchestration import flows
+
+    notify = {
+        "reviewer": args.reviewer,
+        "base_url": args.base_url,
+        "send": args.send,
+        "outbox": args.outbox,
+    } if hasattr(args, "reviewer") else {}  # fmt: skip
+    if args.command == "flow-detect":
+        result = flows.detect_flow(
+            store=args.store, db=args.db, registry=args.registry, duckdb=args.duckdb,
+            postgres=args.postgres, allow_replay=args.allow_replay, **notify,
+        )  # fmt: skip
+    elif args.command == "flow-apply":
+        result = flows.apply_flow(db=args.db, store=args.store, registry=args.registry)
+    elif args.command == "flow-compare":
+        result = flows.compare_flow(
+            db=args.db, registry=args.registry, data=args.data, seeds=args.seeds,
+            candidate={k: getattr(args, k) for k in ("rows", "nulls", "quantiles", "iforest")},
+            proposer=args.by, scores_dir=args.scores_dir, budget_false_per_week=args.budget,
+        )  # fmt: skip
+    else:
+        every = args.apply_every_minutes
+        return flows.serve_flows(
+            {"store": args.store, "db": args.db, "registry": args.registry, **notify},
+            {"db": args.db, "store": args.store, "registry": args.registry},
+            args.detect_cron,
+            timedelta(minutes=every) if every else None,
+        )
+    print(json.dumps(result, indent=2, default=str))
+
+
 def _approvals(args) -> None:
     import ipaddress
 
@@ -202,8 +282,10 @@ def _approvals(args) -> None:
     if args.command == "queue-ingest":
         from .approvals.ingest import ingest
 
-        counts = ingest(queue, args.store, allow_replay=args.allow_replay)
-        return print(f"Recorded {counts['drift']} drift and {counts['anomaly']} anomaly proposals")
+        new = ingest(queue, args.store, allow_replay=args.allow_replay)
+        return print(
+            f"Recorded {len(new['drift'])} drift and {len(new['anomaly'])} anomaly proposals"
+        )
     if args.command == "queue-list":
         for p in queue.list_proposals(args.state, args.limit):
             print(f"{p['proposal_id']} {p['state']:<10} {p['expires_at'][:16]} {p['summary']}")
