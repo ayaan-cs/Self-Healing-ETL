@@ -1,0 +1,59 @@
+# Three containers: the Prefect server, the approval app (queue, tokens, registry) and the
+# detector (flows). Ports are published on 127.0.0.1 only. Nothing here approves or applies
+# anything: a person decides in the approval app, and `apply` runs only when started by hand.
+name: self-healing-etl
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/app.Dockerfile
+  volumes:
+    - app-data:/data
+  environment:
+    APPROVAL_TOKEN_SECRET: ${APPROVAL_TOKEN_SECRET:?set APPROVAL_TOKEN_SECRET to at least 32 random bytes}
+
+services:
+  prefect:
+    build:
+      context: .
+      dockerfile: docker/prefect.Dockerfile
+    volumes:
+      - prefect-data:/data
+    ports:
+      - "127.0.0.1:4200:4200"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4200/api/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  approval:
+    <<: *app
+    command: ["anomaly-detector", "serve", "--host", "0.0.0.0", "--allow-remote",
+              "--db", "/data/approvals.db"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  detector:
+    <<: *app
+    command: ["anomaly-detector", "flows-serve",
+              "--store", "/data/live", "--db", "/data/approvals.db",
+              "--registry", "/data/registry.db", "--outbox", "/data/slack-outbox.jsonl",
+              "--base-url", "http://127.0.0.1:8000", "--reviewer", "${REVIEWER:-reviewer}"]
+    environment:
+      APPROVAL_TOKEN_SECRET: ${APPROVAL_TOKEN_SECRET:?set APPROVAL_TOKEN_SECRET to at least 32 random bytes}
+      PREFECT_API_URL: http://prefect:4200/api
+    depends_on:
+      prefect:
+        condition: service_healthy
+      approval:
+        condition: service_healthy
+
+volumes:
+  app-data:
+  prefect-data:

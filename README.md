@@ -5,7 +5,8 @@ to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drif
 Phase 3 adds metric anomaly detection on the snapshots; Phase 4 adds a human approval queue
 that records decisions on those proposals (and runs nothing); Phase 5 adds Prefect flows that
 propose, Slack alerts with signed review links, and a model registry, with actions run only from
-logged human approvals.
+logged human approvals; Phase 6 packages the system with Docker Compose and adds a static
+evaluation report.
 
 ## Setup
 
@@ -238,3 +239,62 @@ uv run anomaly-detector flows-serve --reviewer alice   # daily detect at 07:00 U
 ```
 
 The flow commands set `PREFECT_SERVER_ANALYTICS_ENABLED=false` unless you set it yourself.
+
+## Docker Compose (Phase 6)
+
+Three containers, built from `docker/`:
+
+| service | image | what it runs |
+|---|---|---|
+| `prefect` | `docker/prefect.Dockerfile` (Prefect 3.10.0) | the Prefect OSS API and UI on http://127.0.0.1:4200 |
+| `approval` | `docker/app.Dockerfile` | the approval API on http://127.0.0.1:8000: queue, signed tokens, review pages |
+| `detector` | `docker/app.Dockerfile` | `flows-serve`: registers the flows with Prefect and serves the daily detect schedule |
+
+The approval app and the detector share the `app-data` volume, which holds the snapshot store, the
+SQLite queue and registry, and the Slack dry-run outbox. Ports are published on 127.0.0.1 only.
+The approval API binds `0.0.0.0` inside its container (`--allow-remote`), because a published port
+cannot reach a loopback bind inside a container. Nothing in the stack approves or applies
+anything: a person decides through the approval app, and `flow-apply` runs only when started by
+hand.
+
+```bash
+# APPROVAL_TOKEN_SECRET: at least 32 random bytes, e.g. python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+echo "APPROVAL_TOKEN_SECRET=<your secret>" > .env    # git-ignored; Compose reads it
+docker compose up -d --build --wait
+
+# Put a snapshot store with an approved baseline at /data/live (see scripts/demo.sh), then:
+docker compose exec detector prefect deployment run detect-and-propose/detect --watch
+docker compose exec detector anomaly-detector queue-list --db /data/approvals.db --state pending
+docker compose exec detector cat /data/slack-outbox.jsonl        # dry-run Slack messages with review links
+# After a person approves or rejects in the browser:
+docker compose exec detector anomaly-detector flow-apply \
+    --db /data/approvals.db --store /data/live --registry /data/registry.db
+
+docker compose down        # add -v to delete the volumes
+```
+
+To send real Slack alerts, add `SLACK_WEBHOOK_URL` to the detector's environment and `--send` to
+its command in `compose.yaml`.
+
+### Demo
+
+```bash
+bash scripts/demo.sh
+```
+
+The script writes a demo secret to `.env` if there is none, builds and starts the stack, generates
+a synthetic warehouse, snapshots it day by day, adds a column to one source table, and runs the
+detect deployment once. It then lists the pending proposals and stops. Nothing is approved or
+applied. `DAYS=60 bash scripts/demo.sh` uses a longer history.
+
+## Evaluation report
+
+`docs/evaluation-report.md` is a static report of the Phase 3 held-out metrics: thresholds,
+recall by anomaly type, alerts by detector family, the Prophet comparison and calibration. It is
+rendered from the `phase3_report.json` that `anomaly-eval` writes; the renderer copies numbers
+and computes none:
+
+```bash
+uv run anomaly-detector anomaly-eval --tune 1001 1002 --eval 42 7 123 2942 --data data --out data/phase3
+python3 scripts/evaluation_report.py data/phase3/phase3_report.json docs/evaluation-report.md
+```
