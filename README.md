@@ -2,7 +2,8 @@
 
 Pipeline anomaly and schema drift detector. Phase 1 is the synthetic warehouse generator used
 to train and evaluate detectors; Phase 2 adds metadata snapshots and schema drift detection;
-Phase 3 adds metric anomaly detection on the snapshots.
+Phase 3 adds metric anomaly detection on the snapshots; Phase 4 adds a human approval queue
+that records decisions on those proposals (and runs nothing).
 
 ## Setup
 
@@ -155,3 +156,34 @@ uv run anomaly-detector anomaly-eval --tune 1001 1002 --eval 42 7 123 2942 --out
 <out>/threshold_sweep.csv                recall and false alerts/week per threshold (tuning seeds)
 <out>/reliability.png                    calibration of P(anomaly | |z|) on the evaluation seeds
 ```
+
+## Approval queue (Phase 4)
+
+Drift proposals (Phase 2) and anomaly alerts (Phase 3) are recorded in a SQLite queue in WAL
+mode (`approvals/queue.py`). Each proposal is *pending* until it gets exactly one decision:
+*approved* or *rejected* by a person, *expired* after 7 days (`--expire-days`), or *superseded*
+when a newer proposal arrives for the same table column (drift) or detector series (anomaly).
+Both tables are insert-only (triggers abort UPDATE and DELETE), so the decision log records who
+decided, when and why, and can't be edited. Expiry and supersession are logged as `system`.
+
+Deciding needs a signed, single-use token (HMAC-SHA256, `approvals/tokens.py`) for one proposal
+and one action, issued to a named person. The secret comes from `APPROVAL_TOKEN_SECRET` (32 or
+more bytes) and is never stored. Decisions are **only recorded**: no endpoint retrains,
+promotes, rolls back, suppresses or changes a schema. Approved actions will run as separate
+flows (Phase 5).
+
+```bash
+export APPROVAL_TOKEN_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+uv run anomaly-detector queue-ingest --store data/snapshots     # record open proposals + alerts
+uv run anomaly-detector queue-list --state pending
+uv run anomaly-detector queue-token --proposal <id> --action approve --to alice
+uv run anomaly-detector serve                                  # http://127.0.0.1:8000/docs
+curl -X POST localhost:8000/proposals/<id>/approve \
+     -H 'content-type: application/json' -d '{"token": "<token>", "reason": "expected change"}'
+```
+
+`serve` binds 127.0.0.1 by default and refuses any other address unless you pass `--allow-remote`.
+Read endpoints: `GET /health`, `/proposals?state=`, `/proposals/{id}`, `/decisions`. Decision
+endpoints: `POST /proposals/{id}/approve` and `/reject` with `{"token", "reason"}`. A bad,
+tampered or expired token returns 401, a reused token or a proposal that isn't pending returns
+409, and an unknown proposal returns 404.

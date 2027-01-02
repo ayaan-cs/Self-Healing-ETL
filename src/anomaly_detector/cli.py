@@ -68,7 +68,38 @@ def main(argv: list[str] | None = None) -> None:
     exp.add_argument("--out", type=Path, default=Path("data/phase3"))
     exp.add_argument("--no-prophet", action="store_true")
 
+    def queue_args(p):
+        p.add_argument("--db", type=Path, default=Path("data/approvals.db"))
+        p.add_argument("--expire-days", type=float, default=7.0, help="pending proposals expire")
+
+    qin = sub.add_parser("queue-ingest", help="record open proposals and alerts for approval")
+    queue_args(qin)
+    qin.add_argument("--store", type=Path, default=Path("data/snapshots"))
+    qin.add_argument("--allow-replay", action="store_true", help="ingest a replay store (demo)")
+
+    qls = sub.add_parser("queue-list", help="list proposals in the approval queue")
+    queue_args(qls)
+    qls.add_argument("--state", help="pending, approved, rejected, expired or superseded")
+    qls.add_argument("--limit", type=int, default=100)
+
+    qtok = sub.add_parser("queue-token", help="issue a single-use approve or reject token")
+    queue_args(qtok)
+    qtok.add_argument("--proposal", required=True)
+    qtok.add_argument("--action", choices=["approve", "reject"], required=True)
+    qtok.add_argument("--to", required=True, help="the person who will decide")
+    qtok.add_argument("--ttl-hours", type=float, default=24.0)
+
+    srv = sub.add_parser("serve", help="serve the approval API (records decisions only)")
+    queue_args(srv)
+    srv.add_argument("--host", default="127.0.0.1")
+    srv.add_argument("--port", type=int, default=8000)
+    srv.add_argument(
+        "--allow-remote", action="store_true", help="required to bind a non-loopback address"
+    )
+
     args = parser.parse_args(argv)
+    if args.command.startswith("queue-") or args.command == "serve":
+        return _approvals(args)
     if args.command == "detect":
         return _detect(args)
     if args.command == "anomaly-eval":
@@ -159,6 +190,46 @@ def _detect(args) -> None:
     for (detector, family), n in alerts.groupby(["detector", "family"]).size().items():
         print(f"{detector} {family}: {n} alerts")
     print(f"{len(alerts)} proposed alerts recorded to {path} (nothing acted on)")
+
+
+def _approvals(args) -> None:
+    import ipaddress
+
+    from .approvals import tokens
+    from .approvals.queue import ApprovalQueue
+
+    queue = ApprovalQueue(args.db, timedelta(days=args.expire_days))
+    if args.command == "queue-ingest":
+        from .approvals.ingest import ingest
+
+        counts = ingest(queue, args.store, allow_replay=args.allow_replay)
+        return print(f"Recorded {counts['drift']} drift and {counts['anomaly']} anomaly proposals")
+    if args.command == "queue-list":
+        for p in queue.list_proposals(args.state, args.limit):
+            print(f"{p['proposal_id']} {p['state']:<10} {p['expires_at'][:16]} {p['summary']}")
+        return None
+    if args.command == "queue-token":
+        proposal = queue.get(args.proposal)
+        if proposal is None or proposal["state"] != "pending":
+            state = "unknown" if proposal is None else proposal["state"]
+            raise SystemExit(f"proposal {args.proposal} is {state}, not pending")
+        secret = tokens.load_secret()
+        ttl = timedelta(hours=args.ttl_hours)
+        return print(
+            tokens.issue(secret, args.proposal, args.action, args.to, datetime.now(UTC), ttl)
+        )
+    host = args.host
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if not loopback and not args.allow_remote:
+        raise SystemExit(f"refusing to bind {host}; pass --allow-remote to expose the API")
+    import uvicorn
+
+    from .approvals.api import create_app
+
+    uvicorn.run(create_app(queue, tokens.load_secret()), host=host, port=args.port)
 
 
 def _replay(args) -> None:
